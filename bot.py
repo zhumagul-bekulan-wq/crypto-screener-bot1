@@ -3,6 +3,7 @@ import json
 import os
 import time
 import threading
+import re
 from collections import deque
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -36,6 +37,9 @@ WS_BASE = "wss://fstream.binance.com/stream?streams="
 
 BOT = None
 
+# Регулярка: только латиница, цифры и подчёркивание
+LATIN_SYMBOL_RE = re.compile(r'^[A-Z0-9_]+USDT$')
+
 
 # ===================== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ =====================
 
@@ -58,6 +62,14 @@ def chunks(items: List[str], size: int):
         yield items[i:i + size]
 
 
+class BinanceAPIError(Exception):
+    """Кастомная ошибка для Binance API"""
+    def __init__(self, status_code: int, message: str):
+        self.status_code = status_code
+        self.message = message
+        super().__init__(f"HTTP {status_code}: {message}")
+
+
 def http_get_json(path: str, params=None, retries: int = 4):
     url = BASE_URL + path
     last_error = None
@@ -71,13 +83,20 @@ def http_get_json(path: str, params=None, retries: int = 4):
                 time.sleep(min(wait_time, 30))
                 continue
 
+            if response.status_code == 451:
+                raise BinanceAPIError(451, f"Geographic restriction: {url}")
+
             response.raise_for_status()
             return response.json()
 
+        except BinanceAPIError:
+            raise
         except Exception as e:
             last_error = e
             time.sleep(1 + attempt * 2)
 
+    if last_error is None:
+        raise BinanceAPIError(0, f"Unknown error after {retries} retries: {url}")
     raise last_error
 
 
@@ -88,17 +107,19 @@ def fetch_universe_sync():
     valid_symbols = set()
 
     for item in info.get("symbols", []):
+        symbol = item.get("symbol", "")
         if (
             item.get("quoteAsset") == "USDT"
             and item.get("status") == "TRADING"
             and item.get("contractType") == "PERPETUAL"
+            and LATIN_SYMBOL_RE.match(symbol)
         ):
-            valid_symbols.add(item["symbol"])
+            valid_symbols.add(symbol)
 
     volumes = {}
 
     for ticker in tickers:
-        symbol = ticker.get("symbol")
+        symbol = ticker.get("symbol", "")
         if symbol not in valid_symbols:
             continue
 
@@ -114,14 +135,20 @@ def fetch_universe_sync():
 def fetch_5m_history_sync(symbol: str):
     limit = LOOKBACK_5M_CANDLES + 2
 
-    klines = http_get_json(
-        "/fapi/v1/klines",
-        params={
-            "symbol": symbol,
-            "interval": "5m",
-            "limit": limit
-        }
-    )
+    try:
+        klines = http_get_json(
+            "/fapi/v1/klines",
+            params={
+                "symbol": symbol,
+                "interval": "5m",
+                "limit": limit
+            }
+        )
+    except BinanceAPIError as e:
+        if e.status_code == 451:
+            print(f"  [SKIP] {symbol}: гео-блокировка klines, пропускаем")
+            return []
+        raise
 
     now_ms = int(time.time() * 1000)
     closed = []
@@ -207,7 +234,7 @@ class Stats:
     universe_last_refresh: float = 0
 
 
-# ===================== HTTP SERVER ДЛЯ HUGGING FACE =====================
+# ===================== HTTP SERVER =====================
 
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
